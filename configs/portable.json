@@ -1,0 +1,9 @@
+{
+  "seed": 42,
+  "epochs": 18,
+  "batch_size": 128,
+  "learning_rate": 0.003,
+  "depths": [3],
+  "device": "cpu",
+  "data_dir": "data/processed/handwriting"
+}
