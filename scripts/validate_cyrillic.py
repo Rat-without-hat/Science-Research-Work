@@ -14,10 +14,13 @@ def main() -> int:
     for split, report in reports.items():
         print(
             f"{split}: {report.readable}/{report.images} readable images, "
-            f"{report.annotations} nonempty annotations, {len(report.errors)} errors"
+            f"{report.annotations} nonempty annotations, "
+            f"{len(report.errors)} errors, {len(report.warnings)} warnings"
         )
         for error in report.errors:
             print(f"  {error}")
+        for warning in report.warnings:
+            print(f"  WARNING: {warning}")
     return int(any(report.errors for report in reports.values()))
 
 

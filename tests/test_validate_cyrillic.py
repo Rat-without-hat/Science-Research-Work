@@ -14,7 +14,9 @@ def archive(tmp_path: Path) -> Path:
     for split in ("train", "test"):
         folder = tmp_path / split
         folder.mkdir()
-        Image.new("L", (16, 16)).save(folder / "word.png")
+        image = Image.new("L", (16, 16), 255)
+        image.putpixel((8, 8), 0)
+        image.save(folder / "word.png")
         (tmp_path / f"{split}.tsv").write_text(
             'word.png\t"Два слова"', encoding="utf-8-sig"
         )
@@ -88,3 +90,52 @@ def test_missing_tsv_still_checks_images(archive: Path) -> None:
     assert report.readable == 1
     assert len(report.errors) == 1
     assert "train.tsv" in report.errors[0]
+
+
+@pytest.mark.parametrize("color", ["white", "black", "gray", "blue"])
+def test_uniform_image_is_empty(archive: Path, color: str) -> None:
+    path = archive / "train/word.png"
+    Image.new("RGB", (16, 16), color).save(path)
+    report = validate_dataset(archive)["train"]
+    assert report.readable == 1
+    assert report.errors == [f"{path}: empty image (uniform color)"]
+    assert not report.warnings
+
+
+def test_fully_transparent_image_is_empty(archive: Path) -> None:
+    path = archive / "test/word.png"
+    image = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+    image.putpixel((8, 8), (255, 255, 255, 0))
+    image.save(path)
+    report = validate_dataset(archive)["test"]
+    assert report.errors == [f"{path}: empty image (uniform color)"]
+    assert not report.warnings
+
+
+@pytest.mark.parametrize("contrast", [1, 15, 16])
+def test_low_contrast_only_warns_below_threshold(archive: Path, contrast: int) -> None:
+    path = archive / "train/word.png"
+    image = Image.new("L", (16, 16), 255)
+    image.putpixel((8, 8), 255 - contrast)
+    image.save(path)
+    original = path.read_bytes()
+    report = validate_dataset(archive)["train"]
+    assert not report.errors
+    assert report.readable == 1
+    assert path.read_bytes() == original
+    if contrast < 16:
+        assert report.warnings == [
+            f"{path}: low contrast (brightness range {contrast})"
+        ]
+    else:
+        assert not report.warnings
+
+
+def test_distinct_colors_with_equal_brightness_are_not_empty(archive: Path) -> None:
+    path = archive / "test/word.png"
+    image = Image.new("RGB", (16, 16), (255, 0, 0))
+    image.putpixel((8, 8), (0, 130, 0))
+    image.save(path)
+    report = validate_dataset(archive)["test"]
+    assert not report.errors
+    assert report.warnings == [f"{path}: low contrast (brightness range 0)"]

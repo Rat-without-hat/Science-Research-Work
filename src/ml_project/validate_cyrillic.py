@@ -6,6 +6,8 @@ from pathlib import Path
 
 from PIL import Image
 
+LOW_CONTRAST_THRESHOLD = 16
+
 
 @dataclass
 class SplitReport:
@@ -15,6 +17,25 @@ class SplitReport:
     readable: int = 0
     annotations: int = 0
     errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def _check_contrast(image: Image.Image, path: Path, report: SplitReport) -> None:
+    # Render transparent pixels on white paper as in character preprocessing.
+    if image.has_transparency_data:
+        rgba = image.convert("RGBA")
+        rgb = Image.new("RGB", image.size, "white")
+        rgb.paste(rgba, mask=rgba.getchannel("A"))
+    else:
+        rgb = image.convert("RGB")
+
+    low, high = rgb.convert("L").getextrema()
+    contrast = high - low
+    # Distinct colors can have identical luminance.
+    if contrast == 0 and all(lo == hi for lo, hi in rgb.getextrema()):
+        report.errors.append(f"{path}: empty image (uniform color)")
+    elif contrast < LOW_CONTRAST_THRESHOLD:
+        report.warnings.append(f"{path}: low contrast (brightness range {contrast})")
 
 
 def _read_annotations(path: Path, report: SplitReport) -> dict[str, int] | None:
@@ -74,6 +95,7 @@ def _check_split(folder: Path) -> SplitReport:
             # Pillow requires reopening after verify() to decode the pixels.
             with Image.open(path) as image:
                 image.load()
+                _check_contrast(image, path, report)
         except Exception as exc:
             # Pillow plugins raise different exceptions for malformed files.
             report.errors.append(f"{path}: unreadable image ({exc})")
@@ -87,5 +109,5 @@ def _check_split(folder: Path) -> SplitReport:
 
 
 def validate_dataset(root: Path) -> dict[str, SplitReport]:
-    """Decode both splits and match filenames to annotations within each split."""
+    """Check readability, uniformity, contrast and annotations in both splits."""
     return {split: _check_split(root / split) for split in ("train", "test")}
