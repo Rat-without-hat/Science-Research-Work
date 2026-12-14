@@ -1,12 +1,15 @@
 """Check Cyrillic Handwriting Dataset images and TSV annotations in place."""
 
 import csv
+import hashlib
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from PIL import Image
 
 LOW_CONTRAST_THRESHOLD = 16
+type ImageKey = tuple[tuple[int, int], bytes]
 
 
 @dataclass
@@ -20,15 +23,17 @@ class SplitReport:
     warnings: list[str] = field(default_factory=list)
 
 
-def _check_contrast(image: Image.Image, path: Path, report: SplitReport) -> None:
+def _on_white_background(image: Image.Image) -> Image.Image:
     # Render transparent pixels on white paper as in character preprocessing.
     if image.has_transparency_data:
         rgba = image.convert("RGBA")
         rgb = Image.new("RGB", image.size, "white")
         rgb.paste(rgba, mask=rgba.getchannel("A"))
-    else:
-        rgb = image.convert("RGB")
+        return rgb
+    return image.convert("RGB")
 
+
+def _check_contrast(rgb: Image.Image, path: Path, report: SplitReport) -> None:
     low, high = rgb.convert("L").getextrema()
     contrast = high - low
     # Distinct colors can have identical luminance.
@@ -36,6 +41,26 @@ def _check_contrast(image: Image.Image, path: Path, report: SplitReport) -> None
         report.errors.append(f"{path}: empty image (uniform color)")
     elif contrast < LOW_CONTRAST_THRESHOLD:
         report.warnings.append(f"{path}: low contrast (brightness range {contrast})")
+
+
+def _allowed_character(char: str) -> bool:
+    return (
+        char in " 0123456789"
+        or unicodedata.category(char).startswith("P")
+        or (char.isalpha() and "CYRILLIC" in unicodedata.name(char, ""))
+    )
+
+
+def _check_characters(text: str, location: str, report: SplitReport) -> None:
+    # Compose letters such as ё and й before checking the alphabet.
+    characters = dict.fromkeys(unicodedata.normalize("NFC", text))
+    invalid = [
+        f"{char!r} (U+{ord(char):04X})"
+        for char in characters
+        if not _allowed_character(char)
+    ]
+    if invalid:
+        report.errors.append(f"{location}: invalid characters: {', '.join(invalid)}")
 
 
 def _read_annotations(path: Path, report: SplitReport) -> dict[str, int] | None:
@@ -65,6 +90,7 @@ def _read_annotations(path: Path, report: SplitReport) -> dict[str, int] | None:
                     report.errors.append(f"{location}: empty text for {name}")
                 else:
                     report.annotations += 1
+                    _check_characters(text, f"{location}: {name}", report)
     except OSError as exc:
         report.errors.append(f"Cannot read {path}: {exc}")
         return None
@@ -73,15 +99,16 @@ def _read_annotations(path: Path, report: SplitReport) -> dict[str, int] | None:
     return lines
 
 
-def _check_split(folder: Path) -> SplitReport:
+def _check_split(folder: Path) -> tuple[SplitReport, dict[ImageKey, list[str]]]:
     report = SplitReport()
+    images: dict[ImageKey, list[str]] = {}
     tsv = folder.with_suffix(".tsv")
     lines = _read_annotations(tsv, report)
     try:
         paths = sorted(p for p in folder.iterdir() if p.name != ".DS_Store")
     except OSError as exc:
         report.errors.append(f"Cannot list {folder}: {exc}")
-        return report
+        return report, images
 
     if not paths:
         report.errors.append(f"{folder}: no images")
@@ -95,19 +122,29 @@ def _check_split(folder: Path) -> SplitReport:
             # Pillow requires reopening after verify() to decode the pixels.
             with Image.open(path) as image:
                 image.load()
-                _check_contrast(image, path, report)
+                rgb = _on_white_background(image)
+                _check_contrast(rgb, path, report)
+                key = (rgb.size, hashlib.sha256(rgb.tobytes()).digest())
         except Exception as exc:
             # Pillow plugins raise different exceptions for malformed files.
             report.errors.append(f"{path}: unreadable image ({exc})")
             continue
         report.readable += 1
+        images.setdefault(key, []).append(path.name)
 
     if lines:
         for name, number in lines.items():
             report.errors.append(f"{tsv.name}:{number}: missing image {name}")
-    return report
+    return report, images
 
 
 def validate_dataset(root: Path) -> dict[str, SplitReport]:
-    """Check readability, uniformity, contrast and annotations in both splits."""
-    return {split: _check_split(root / split) for split in ("train", "test")}
+    """Validate images and annotations and report train/test overlap in test."""
+    train, train_images = _check_split(root / "train")
+    test, test_images = _check_split(root / "test")
+    for key, names in test_images.items():
+        if key in train_images:
+            matches = ", ".join(f"train/{name}" for name in train_images[key])
+            for name in names:
+                test.errors.append(f"test/{name}: duplicate image of {matches}")
+    return {"train": train, "test": test}

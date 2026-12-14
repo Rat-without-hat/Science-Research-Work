@@ -11,11 +11,11 @@ from ml_project.validate_cyrillic import SplitReport, validate_dataset
 @pytest.fixture
 def archive(tmp_path: Path) -> Path:
     """Create one annotated image per split using the same filename in both."""
-    for split in ("train", "test"):
+    for offset, split in enumerate(("train", "test")):
         folder = tmp_path / split
         folder.mkdir()
         image = Image.new("L", (16, 16), 255)
-        image.putpixel((8, 8), 0)
+        image.putpixel((8 + offset, 8), 0)
         image.save(folder / "word.png")
         (tmp_path / f"{split}.tsv").write_text(
             'word.png\t"Два слова"', encoding="utf-8-sig"
@@ -48,11 +48,12 @@ def test_invalid_rows_do_not_hide_later_errors(archive: Path) -> None:
     )
     report = validate_dataset(archive)["test"]
     assert report.readable == report.annotations == 1
-    assert len(report.errors) == 7
-    for number, error in enumerate(report.errors, 1):
+    assert len(report.errors) == 8
+    for number, error in enumerate(report.errors[:7], 1):
         assert error.startswith(f"test.tsv:{number}:")
     assert "empty text for word.png" in report.errors[5]
     assert "duplicate word.png (first line 6)" in report.errors[6]
+    assert "test.tsv:7: word.png: invalid characters" in report.errors[7]
 
 
 def test_corrupt_and_truncated_images(archive: Path) -> None:
@@ -139,3 +140,58 @@ def test_distinct_colors_with_equal_brightness_are_not_empty(archive: Path) -> N
     report = validate_dataset(archive)["test"]
     assert not report.errors
     assert report.warnings == [f"{path}: low contrast (brightness range 0)"]
+
+
+def test_duplicate_across_splits_with_different_encoding(archive: Path) -> None:
+    source = archive / "train/word.png"
+    target = archive / "test/copy.png"
+    with Image.open(source) as image:
+        image.convert("RGBA").save(target, compress_level=0)
+    assert source.read_bytes() != target.read_bytes()
+    (archive / "test.tsv").write_text(
+        "word.png\tДва слова\ncopy.png\tДругая подпись\n", encoding="utf-8"
+    )
+    reports = validate_dataset(archive)
+    assert not reports["train"].errors
+    assert reports["test"].errors == [
+        "test/copy.png: duplicate image of train/word.png"
+    ]
+
+
+def test_duplicate_lists_all_training_matches(archive: Path) -> None:
+    data = (archive / "train/word.png").read_bytes()
+    (archive / "train/extra.png").write_bytes(data)
+    (archive / "train.tsv").write_text(
+        "word.png\tСлово\nextra.png\tСлово\n", encoding="utf-8"
+    )
+    (archive / "test/word.png").write_bytes(data)
+    reports = validate_dataset(archive)
+    assert not reports["train"].errors
+    assert reports["test"].errors == [
+        "test/word.png: duplicate image of train/extra.png, train/word.png"
+    ]
+
+
+def test_same_pixel_bytes_with_different_dimensions(archive: Path) -> None:
+    with Image.open(archive / "train/word.png") as image:
+        Image.frombytes("L", (8, 32), image.tobytes()).save(archive / "test/word.png")
+    assert not validate_dataset(archive)["test"].errors
+
+
+@pytest.mark.parametrize(
+    "text", ["«Ёжик», йод — 10,5…", "0123456789", "Їжак", "Е\u0308лка", "Да?!"]
+)
+def test_allowed_annotation_characters(archive: Path, text: str) -> None:
+    (archive / "train.tsv").write_text(f"word.png\t{text}\n", encoding="utf-8")
+    assert not validate_dataset(archive)["train"].errors
+
+
+@pytest.mark.parametrize("char", ["a", "Ω", "٣", "９", "🙂", "+", "=", "№", "\u200b"])
+def test_invalid_annotation_characters(archive: Path, char: str) -> None:
+    (archive / "test.tsv").write_text(
+        f"word.png\tПример {char}{char} 42\n", encoding="utf-8"
+    )
+    report = validate_dataset(archive)["test"]
+    assert report.errors == [
+        f"test.tsv:1: word.png: invalid characters: {char!r} (U+{ord(char):04X})"
+    ]
