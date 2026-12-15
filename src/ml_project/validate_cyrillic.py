@@ -9,6 +9,7 @@ from pathlib import Path
 from PIL import Image
 
 LOW_CONTRAST_THRESHOLD = 16
+ALLOWED_PUNCTUATION = "()-,.;:?!«»[]'"
 type ImageKey = tuple[tuple[int, int], bytes]
 
 
@@ -46,17 +47,23 @@ def _check_contrast(rgb: Image.Image, path: Path, report: SplitReport) -> None:
 def _allowed_character(char: str) -> bool:
     return (
         char in " 0123456789"
-        or unicodedata.category(char).startswith("P")
+        or char in ALLOWED_PUNCTUATION
         or (char.isalpha() and "CYRILLIC" in unicodedata.name(char, ""))
     )
 
 
 def _check_characters(text: str, location: str, report: SplitReport) -> None:
-    # Compose letters such as ё and й before checking the alphabet.
-    characters = dict.fromkeys(unicodedata.normalize("NFC", text))
+    # Compose letters such as ё and й without folding punctuation (U+037E to ";").
+    characters: list[str] = []
+    for char in text:
+        if characters and characters[-1].isalpha() and unicodedata.combining(char):
+            letter = characters.pop()
+            characters.extend(unicodedata.normalize("NFC", letter + char))
+        else:
+            characters.append(char)
     invalid = [
         f"{char!r} (U+{ord(char):04X})"
-        for char in characters
+        for char in dict.fromkeys(characters)
         if not _allowed_character(char)
     ]
     if invalid:

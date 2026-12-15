@@ -179,14 +179,28 @@ def test_same_pixel_bytes_with_different_dimensions(archive: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "text", ["«Ёжик», йод — 10,5…", "0123456789", "Їжак", "Е\u0308лка", "Да?!"]
+    "text",
+    [
+        "Ёжик, йод - 10,5.",
+        "0123456789",
+        "Їжак",
+        "Е\u0308лка",
+        "Да?!",
+        "Раз: два; три",
+        "«Слово» (см. [12])",
+        "Д'Артаньян",
+        *"()«»[]'",
+    ],
 )
 def test_allowed_annotation_characters(archive: Path, text: str) -> None:
     (archive / "train.tsv").write_text(f"word.png\t{text}\n", encoding="utf-8")
     assert not validate_dataset(archive)["train"].errors
 
 
-@pytest.mark.parametrize("char", ["a", "Ω", "٣", "９", "🙂", "+", "=", "№", "\u200b"])
+@pytest.mark.parametrize(
+    "char",
+    list('aΩ٣９🙂+=№—–…/%"_{}‘’“”`') + ["\u200b", "\u00a0", "\u037e"],
+)
 def test_invalid_annotation_characters(archive: Path, char: str) -> None:
     (archive / "test.tsv").write_text(
         f"word.png\tПример {char}{char} 42\n", encoding="utf-8"
@@ -194,4 +208,22 @@ def test_invalid_annotation_characters(archive: Path, char: str) -> None:
     report = validate_dataset(archive)["test"]
     assert report.errors == [
         f"test.tsv:1: word.png: invalid characters: {char!r} (U+{ord(char):04X})"
+    ]
+
+
+def test_quoted_tsv_annotation_with_tab(archive: Path) -> None:
+    (archive / "train.tsv").write_text('word.png\t"Два\tслова"\n', encoding="utf-8")
+    report = validate_dataset(archive)["train"]
+    assert report.errors == [
+        "train.tsv:1: word.png: invalid characters: '\\t' (U+0009)"
+    ]
+
+
+def test_only_disallowed_punctuation_is_reported(archive: Path) -> None:
+    (archive / "test.tsv").write_text(
+        "word.png\t«Текст» (50%) [1/2]\n", encoding="utf-8"
+    )
+    report = validate_dataset(archive)["test"]
+    assert report.errors == [
+        "test.tsv:1: word.png: invalid characters: '%' (U+0025), '/' (U+002F)"
     ]
