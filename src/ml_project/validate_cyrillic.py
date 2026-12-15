@@ -26,8 +26,8 @@ class SplitReport:
     warnings: list[str] = field(default_factory=list)
 
 
-def _on_white_background(image: Image.Image) -> Image.Image:
-    # Render transparent pixels on white paper as in character preprocessing.
+def on_white_background(image: Image.Image) -> Image.Image:
+    """Render transparent pixels on white paper as in character preprocessing."""
     if image.has_transparency_data:
         rgba = image.convert("RGBA")
         rgb = Image.new("RGB", image.size, "white")
@@ -131,7 +131,7 @@ def _check_split(folder: Path) -> tuple[SplitReport, dict[ImageKey, list[str]]]:
             # Pillow requires reopening after verify() to decode the pixels.
             with Image.open(path) as image:
                 image.load()
-                rgb = _on_white_background(image)
+                rgb = on_white_background(image)
                 _check_contrast(rgb, path, report)
                 key = (rgb.size, hashlib.sha256(rgb.tobytes()).digest())
         except Exception as exc:
