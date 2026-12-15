@@ -1,4 +1,4 @@
-"""Validate both splits of the Cyrillic Handwriting Dataset."""
+"""Validate train, val and test splits of the Cyrillic Handwriting Dataset."""
 
 import argparse
 from pathlib import Path

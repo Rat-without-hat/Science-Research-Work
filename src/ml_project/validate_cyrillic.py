@@ -8,6 +8,8 @@ from pathlib import Path
 
 from PIL import Image
 
+from .config import SPLITS
+
 LOW_CONTRAST_THRESHOLD = 16
 ALLOWED_PUNCTUATION = "()-,.;:?!«»[]'"
 type ImageKey = tuple[tuple[int, int], bytes]
@@ -146,12 +148,17 @@ def _check_split(folder: Path) -> tuple[SplitReport, dict[ImageKey, list[str]]]:
 
 
 def validate_dataset(root: Path) -> dict[str, SplitReport]:
-    """Validate images and annotations and report train/test overlap in test."""
-    train, train_images = _check_split(root / "train")
-    test, test_images = _check_split(root / "test")
-    for key, names in test_images.items():
-        if key in train_images:
-            matches = ", ".join(f"train/{name}" for name in train_images[key])
-            for name in names:
-                test.errors.append(f"test/{name}: duplicate image of {matches}")
-    return {"train": train, "test": test}
+    """Validate each split and report pixel matches with all earlier splits."""
+    reports = {}
+    seen: dict[ImageKey, list[str]] = {}
+    for split in SPLITS:
+        report, images = _check_split(root / split)
+        reports[split] = report
+        for key, names in images.items():
+            if key in seen:
+                matches = ", ".join(seen[key])
+                report.errors.extend(
+                    f"{split}/{name}: duplicate image of {matches}" for name in names
+                )
+            seen.setdefault(key, []).extend(f"{split}/{name}" for name in names)
+    return reports
