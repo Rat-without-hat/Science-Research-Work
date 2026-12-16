@@ -22,6 +22,7 @@ def test_full_cyrillic_pipeline() -> None:
     for split in SPLITS:
         loader = loaders[split]
         assert isinstance(loader.batch_sampler, WidthBucketBatchSampler)
+        loader.batch_sampler.set_epoch(0)
         codec = loader.dataset.codec
         rows = {r["filename"]: r for r in read_csv(PROCESSED / f"{split}.csv")}
         assert len(rows) == len(loader.dataset)
@@ -30,6 +31,7 @@ def test_full_cyrillic_pipeline() -> None:
         )
         max_width = 0
         count = 0
+        pixels = useful = 0
         memberships = set()
         previous_width = 0
         for batch in loader:
@@ -44,6 +46,8 @@ def test_full_cyrillic_pipeline() -> None:
                 previous_width = width
             memberships.add(frozenset(batch.filenames))
             assert batch.images.shape == (size, 1, HEIGHT, width)
+            pixels += batch.images.numel()
+            useful += HEIGHT * sum(widths)
             assert batch.images.dtype == torch.float32
             assert 0 <= batch.images.min() <= batch.images.max() <= 1
             padding = torch.arange(width) >= batch.widths[:, None]
@@ -73,6 +77,8 @@ def test_full_cyrillic_pipeline() -> None:
             max_width = max(max_width, width)
         assert not rows
         assert len(memberships) == len(loader)
+        assert loader.batch_sampler.epoch == 0
+        loader.batch_sampler.set_epoch(1)
         next_epoch = {
             frozenset(loader.dataset.rows[i]["filename"] for i in indices)
             for indices in loader.batch_sampler
@@ -81,4 +87,7 @@ def test_full_cyrillic_pipeline() -> None:
             assert memberships != next_epoch
         else:
             assert memberships == next_epoch
-        print(f"{split}: {count} lines, {len(loader)} batches, max width {max_width}")
+        print(
+            f"{split}: {count} lines, {len(loader)} batches, max width {max_width}, "
+            f"{pixels} pixels, padding {1 - useful / pixels:.4%}"
+        )

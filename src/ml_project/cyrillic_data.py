@@ -177,31 +177,71 @@ class WidthBucketBatchSampler(Sampler[list[int]]):
     def __len__(self) -> int:
         return (len(self.widths) + self.batch_size - 1) // self.batch_size
 
+    def set_epoch(self, epoch: int) -> None:
+        """Select a zero-based epoch. Iteration never advances this value."""
+        if type(epoch) is not int or epoch < 0:
+            raise ValueError("epoch must be a non-negative integer")
+        self.epoch = epoch
+
+    def _short_batch_start(
+        self, ordered: list[int], remainder: int, rng: random.Random
+    ) -> int:
+        """Choose a contiguous short batch without bridging avoidable width gaps."""
+        size = self.batch_size
+        low, high = 0, len(ordered) - remainder
+        # A boundary at k*size precedes the short batch. A boundary at
+        # k*size + remainder follows it. Other gaps cannot separate batches.
+        gaps = []
+        for i in range(1, len(ordered)):
+            if i % size not in (0, remainder):
+                continue
+            left, right = self.widths[ordered[i - 1]], self.widths[ordered[i]]
+            if right >= 2 * left:
+                gaps.append((right / left, i))
+        # If constraints conflict, keep the largest relative jumps intact.
+        for _, i in sorted(gaps, reverse=True):
+            if i % size == 0 and i <= high:
+                low = max(low, i)
+            elif i % size == remainder and i - remainder >= low:
+                high = min(high, i - remainder)
+        return rng.randrange(low, high + 1, size)
+
     def __iter__(self) -> Iterator[list[int]]:
         indices = list(range(len(self.widths)))
         if not self.shuffle:
             indices.sort(key=self.widths.__getitem__)
-            yield from map(list, batched(indices, self.batch_size))
-            return
+            return map(list, batched(indices, self.batch_size))
 
-        epoch_seed = self.seed + self.epoch
-        rng = random.Random(epoch_seed)
-        self.epoch += 1
+        rng = random.Random(self.seed + self.epoch)
         rng.shuffle(indices)
-        batches = []
+        single_pool = 1 < self.batch_size < len(indices) <= self.bucket_size
+        batches: list[list[int]] = []
         for group in batched(indices, self.bucket_size):
-            ordered = sorted(group, key=self.widths.__getitem__)
-            # With only one pool, distinct widths would fix all memberships.
-            # Exchange the closest neighbors at alternating batch boundaries.
-            if len(indices) <= self.bucket_size and self.batch_size > 1:
-                first = 1 + epoch_seed % 2
-                for i in range(
-                    first * self.batch_size, len(ordered), 2 * self.batch_size
-                ):
-                    ordered[i - 1], ordered[i] = ordered[i], ordered[i - 1]
-            batches.extend(batched(ordered, self.batch_size))
+            remainder = len(group) % self.batch_size
+            if single_pool:
+                # Limit rank noise as the number of batches grows. The
+                # multiplier is always below two, so distinct bands stay apart.
+                jitter = 2 / len(self)
+                ordered = sorted(
+                    group, key=lambda i: self.widths[i] * (1 + jitter * rng.random())
+                )
+            else:
+                ordered = sorted(group, key=self.widths.__getitem__)
+            if remainder:
+                ranks = (
+                    sorted(group, key=self.widths.__getitem__)
+                    if single_pool
+                    else ordered
+                )
+                start = self._short_batch_start(ranks, remainder, rng)
+                batches.append(ordered[start : start + remainder])
+                del ordered[start : start + remainder]
+            batches.extend(map(list, batched(ordered, self.batch_size)))
+        if single_pool:
+            for batch in batches:
+                batch.sort(key=self.widths.__getitem__)
         rng.shuffle(batches)
-        yield from map(list, batches)
+        return iter(batches)
 
 
 def make_loaders(

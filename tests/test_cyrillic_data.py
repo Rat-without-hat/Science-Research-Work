@@ -2,6 +2,7 @@
 
 import csv
 import os
+from itertools import islice
 from pathlib import Path
 
 import pytest
@@ -173,8 +174,8 @@ def test_loader_order_and_coverage(paths: dict, bucketing: bool) -> None:
 
     expected = [f"{i}.png" for i in range(7)]
     options = dict(batch_size=3, bucketing=bucketing, **paths)
-    loaders = make_loaders(seed=7, **options)
-    same = make_loaders(seed=7, **options)
+    loaders = make_loaders(seed=42, **options)
+    same = make_loaders(seed=42, **options)
     assert tuple(loaders) == SPLITS
     assert [len(b.texts) for b in loaders["val"]] == [3, 3, 1]
     for split in ("val", "test"):
@@ -183,8 +184,53 @@ def test_loader_order_and_coverage(paths: dict, bucketing: bool) -> None:
     assert sorted(epoch) == expected
     assert epoch != expected
     assert epoch == order(same["train"])
+    if bucketing:
+        for train in (loaders["train"], same["train"]):
+            assert order(train) == epoch
+            train.batch_sampler.set_epoch(1)
     assert epoch != order(loaders["train"]) == order(same["train"])
     assert epoch != order(make_loaders(seed=8, **options)["train"])
+
+
+def test_diagnostic_reads_do_not_advance_loader(paths: dict) -> None:
+    loader = make_loaders(batch_size=2, seed=13, **paths)["train"]
+    sampler = loader.batch_sampler
+    sampler.set_epoch(8)
+    expected = list(sampler)
+    assert len(loader) == len(expected)
+    active = iter(loader)
+    first = next(active)
+    assert first.filenames == next(iter(loader)).filenames
+    names = [first.filenames] + [batch.filenames for batch in active]
+    assert names == [[f"{i}.png" for i in batch] for batch in expected]
+    assert [batch.filenames for batch in loader] == names
+    assert sampler.epoch == 8
+
+
+@pytest.mark.parametrize("consumed", [0, 2, 4])
+def test_resume_from_checkpoint(paths: dict, tmp_path: Path, consumed: int) -> None:
+    config = dict(batch_size=2, bucket_size_multiplier=2, seed=17)
+    loader = make_loaders(**paths, **config)["train"]
+    loader.batch_sampler.set_epoch(23)
+    cursor = iter(loader)
+    for _ in range(consumed):
+        next(cursor)
+    path = tmp_path / "checkpoint.pt"
+    torch.save(
+        dict(config=config, epoch=loader.batch_sampler.epoch, batches_done=consumed),
+        path,
+    )
+    expected = [batch.filenames for batch in cursor]
+    loader.batch_sampler.set_epoch(24)
+    following = [batch.filenames for batch in loader]
+
+    state = torch.load(path, weights_only=True)
+    restored = make_loaders(**paths, **state["config"])["train"]
+    restored.batch_sampler.set_epoch(state["epoch"])
+    remaining = islice(restored, state["batches_done"], None)
+    assert [batch.filenames for batch in remaining] == expected
+    restored.batch_sampler.set_epoch(state["epoch"] + 1)
+    assert [batch.filenames for batch in restored] == following
 
 
 def test_sampler_reads_only_manifest_widths(paths: dict) -> None:
@@ -253,3 +299,11 @@ def test_worker_preserves_order(paths: dict) -> None:
     loaders["test"].timeout = 30
     names = [name for batch in loaders["test"] for name in batch.filenames]
     assert names == [f"{i}.png" for i in range(7)]
+
+    train = loaders["train"]
+    train.timeout = 30
+    train.batch_sampler.set_epoch(5)
+    expected = [[f"{i}.png" for i in batch] for batch in train.batch_sampler]
+    assert next(iter(train)).filenames == expected[0]
+    assert [batch.filenames for batch in train] == expected
+    assert train.batch_sampler.epoch == 5
