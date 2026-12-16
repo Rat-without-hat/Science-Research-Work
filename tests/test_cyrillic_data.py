@@ -10,9 +10,11 @@ from PIL import Image
 
 from ml_project.config import SPLITS
 from ml_project.cyrillic_audit import read_csv, save_csv
+from ml_project.cyrillic_benchmark import benchmark, measure
 from ml_project.cyrillic_data import (
     CyrillicDataset,
     TextCodec,
+    WidthBucketBatchSampler,
     collate_fn,
     make_loaders,
 )
@@ -164,13 +166,15 @@ def test_right_padding_and_ctc(paths: dict) -> None:
     assert torch.isinf(short[0]) and torch.isfinite(short[1])
 
 
-def test_loader_order_and_coverage(paths: dict) -> None:
+@pytest.mark.parametrize("bucketing", [False, True])
+def test_loader_order_and_coverage(paths: dict, bucketing: bool) -> None:
     def order(loader):
         return [name for batch in loader for name in batch.filenames]
 
     expected = [f"{i}.png" for i in range(7)]
-    loaders = make_loaders(batch_size=3, seed=7, **paths)
-    same = make_loaders(batch_size=3, seed=7, **paths)
+    options = dict(batch_size=3, bucketing=bucketing, **paths)
+    loaders = make_loaders(seed=7, **options)
+    same = make_loaders(seed=7, **options)
     assert tuple(loaders) == SPLITS
     assert [len(b.texts) for b in loaders["val"]] == [3, 3, 1]
     for split in ("val", "test"):
@@ -180,7 +184,62 @@ def test_loader_order_and_coverage(paths: dict) -> None:
     assert epoch != expected
     assert epoch == order(same["train"])
     assert epoch != order(loaders["train"]) == order(same["train"])
-    assert epoch != order(make_loaders(batch_size=3, seed=8, **paths)["train"])
+    assert epoch != order(make_loaders(seed=8, **options)["train"])
+
+
+def test_sampler_reads_only_manifest_widths(paths: dict) -> None:
+    loaders = make_loaders(
+        processed=paths["processed"],
+        archive=paths["archive"] / "missing",
+        batch_size=3,
+        bucket_size_multiplier=2,
+    )
+    for loader in loaders.values():
+        sampler = loader.batch_sampler
+        assert isinstance(sampler, WidthBucketBatchSampler)
+        assert sampler.widths == (35, 38, 41, 44, 47, 50, 53)
+        assert sampler.bucket_size == 6
+        assert len(list(sampler)) == len(loader) == 3
+
+
+def test_benchmark_runs_both_orders(paths: dict, monkeypatch: pytest.MonkeyPatch):
+    def synthetic_loaders(**kwargs):
+        return make_loaders(**paths, **kwargs)
+
+    monkeypatch.setattr("ml_project.cyrillic_benchmark.make_loaders", synthetic_loaders)
+    results = list(benchmark())
+    modes = ["plain", 5, 10, 20, 50, 100]
+    assert [r["multiplier"] for r in results if r["split"] == "train"] == (
+        modes + modes[::-1]
+    )
+    assert [r["split"] for r in results] == list(SPLITS) * 12
+    assert all(r["seconds"] >= 0 and r["rows"] == 7 for r in results)
+
+
+@pytest.mark.parametrize("split", ["val", "test"])
+def test_restore_manifest_order_and_measure_padding(paths: dict, split: str) -> None:
+    path = paths["processed"] / f"{split}.csv"
+    rows = read_csv(path)
+    mixed = [rows[i] for i in (0, 6, 1, 5, 2, 4, 3)]
+    save_csv(path, mixed)
+    plain = make_loaders(batch_size=2, bucketing=False, **paths)[split]
+    grouped = make_loaders(batch_size=2, **paths)[split]
+    assert [name for b in plain for name in b.filenames] == [
+        r["filename"] for r in mixed
+    ]
+    results = {}
+    for batch in grouped:
+        targets = batch.targets.split(batch.target_lengths.tolist())
+        for name, ids in zip(batch.filenames, targets, strict=True):
+            results[name] = grouped.dataset.codec.decode(ids)
+    assert list(results) == [r["filename"] for r in rows]
+    assert [results[r["filename"]] for r in mixed] == [r["text"] for r in mixed]
+    before, after = measure(plain), measure(grouped)
+    assert before["rows"] == after["rows"] == len(rows)
+    assert before["useful_pixels"] == after["useful_pixels"] == 32 * 308
+    assert after["pixels"] == 32 * (2 * (38 + 44 + 50) + 53)
+    assert after["padding_pct"] == pytest.approx(100 * 9 / 317, abs=0.0001)
+    assert after["pixels"] < before["pixels"]
 
 
 @pytest.mark.skipif(

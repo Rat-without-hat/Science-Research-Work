@@ -7,7 +7,7 @@ import torch
 
 from ml_project.config import SPLITS
 from ml_project.cyrillic_audit import read_csv
-from ml_project.cyrillic_data import PROCESSED, make_loaders
+from ml_project.cyrillic_data import PROCESSED, WidthBucketBatchSampler, make_loaders
 from ml_project.prepare_cyrillic import HEIGHT, STRIDE
 
 
@@ -21,6 +21,7 @@ def test_full_cyrillic_pipeline() -> None:
     generator = torch.Generator().manual_seed(42)
     for split in SPLITS:
         loader = loaders[split]
+        assert isinstance(loader.batch_sampler, WidthBucketBatchSampler)
         codec = loader.dataset.codec
         rows = {r["filename"]: r for r in read_csv(PROCESSED / f"{split}.csv")}
         assert len(rows) == len(loader.dataset)
@@ -29,12 +30,19 @@ def test_full_cyrillic_pipeline() -> None:
         )
         max_width = 0
         count = 0
+        memberships = set()
+        previous_width = 0
         for batch in loader:
             records = [rows.pop(name) for name in batch.filenames]
             size = len(records)
             widths = [int(r["input_width"]) for r in records]
             width = max(widths)
             assert batch.widths.tolist() == widths
+            assert widths == sorted(widths)
+            if split != "train":
+                assert previous_width <= widths[0]
+                previous_width = width
+            memberships.add(frozenset(batch.filenames))
             assert batch.images.shape == (size, 1, HEIGHT, width)
             assert batch.images.dtype == torch.float32
             assert 0 <= batch.images.min() <= batch.images.max() <= 1
@@ -64,4 +72,13 @@ def test_full_cyrillic_pipeline() -> None:
             count += size
             max_width = max(max_width, width)
         assert not rows
+        assert len(memberships) == len(loader)
+        next_epoch = {
+            frozenset(loader.dataset.rows[i]["filename"] for i in indices)
+            for indices in loader.batch_sampler
+        }
+        if split == "train":
+            assert memberships != next_epoch
+        else:
+            assert memberships == next_epoch
         print(f"{split}: {count} lines, {len(loader)} batches, max width {max_width}")

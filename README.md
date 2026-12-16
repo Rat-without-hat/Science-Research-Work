@@ -147,12 +147,26 @@ sequences = batch.targets.split(batch.target_lengths.tolist())
 assert [codec.decode(ids) for ids in sequences] == batch.texts
 ```
 
-Для других путей передайте в `make_loaders` аргументы `archive` и `processed` типа `pathlib.Path`. Только `train` перемешивается при каждом проходе. Повторное создание загрузчиков с тем же `seed` воспроизводит последовательность эпох. У `val` и `test` сохраняется порядок CSV. Все загрузчики возвращают последний неполный батч.
+По умолчанию включена [группировка по ширине](docs/DATASET.md#группировка-по-ширине). Для `train` размер группы равен `batch_size * bucket_size_multiplier`. При настройках по умолчанию это 32 × 100 = 3 200 строк. Один и тот же загрузчик формирует новые батчи при каждом проходе. Повторное создание загрузчиков с тем же `seed` воспроизводит последовательность эпох. Все выборки сохраняют неполный батч.
+
+В `val` и `test` строки идут по возрастанию ширины. Для сопоставления с манифестом используйте `batch.filenames` внутри соответствующей выборки. Режим `bucketing=False` возвращает прежнее случайное перемешивание `train` и порядок CSV для `val` и `test`. Дополнение справа до ширины самого широкого изображения в батче действует в обоих режимах.
+
+```python
+plain = make_loaders(bucketing=False, seed=42)
+grouped = make_loaders(batch_size=32, bucket_size_multiplier=20, seed=42)
+```
+
+Для других путей передайте в `make_loaders` аргументы `archive` и `processed` типа `pathlib.Path`. Для воспроизведения [сравнения множителей](docs/DATASET.md#сравнение-множителей) запустите из корня проекта два обхода каждого режима в прямом и обратном порядке. Скрипт выводит CSV со статистикой по выборкам.
+
+```bash
+mkdir -p artifacts/cyrillic-bucketing
+python scripts/benchmark_cyrillic.py > artifacts/cyrillic-bucketing/benchmark.csv
+```
 
 Обычный `python -m pytest` проверяет компоненты на небольших временных данных. Следующая команда дополнительно проверяет загрузку с одним рабочим процессом и выполняет [полный проход](docs/DATASET.md#батчи-pytorch-и-проверка-ctc) по всем трём выборкам. Нужны исходные изображения, готовые манифесты и доступ к разделяемой памяти PyTorch.
 
 ```bash
-RUN_CYRILLIC_FULL=1 python -m pytest -q -s tests/test_cyrillic_data.py tests/test_cyrillic_pipeline_full.py
+RUN_CYRILLIC_FULL=1 python -m pytest -q -s tests/test_width_bucketing.py tests/test_cyrillic_data.py tests/test_cyrillic_pipeline_full.py
 ```
 
 ### Исследование данных для CRNN

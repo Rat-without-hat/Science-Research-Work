@@ -60,6 +60,7 @@ project/
 │       ├── data.py
 │       ├── prepare_cyrillic.py
 │       ├── cyrillic_data.py
+│       ├── cyrillic_benchmark.py
 │       ├── models.py
 │       ├── training.py
 │       ├── evaluation.py
@@ -68,6 +69,7 @@ project/
 │       └── utils.py
 ├── scripts/
 │   ├── train.py
+│   ├── benchmark_cyrillic.py
 │   ├── evaluate.py
 │   └── predict.py
 ├── tests/
@@ -131,6 +133,8 @@ project/
 Для классификатора отдельных символов `data.py` предоставляет `Characters` с фиксированным входом 32×32 и алфавитом из `config.py`.
 
 Для рукописных строк `prepare_cyrillic.py` создаёт манифесты и алфавит по train. Функция `load_line()` в этом же модуле отвечает за воспроизведение преобразований и проверку контрольных сумм. Модуль `cyrillic_data.py` использует её в `CyrillicDataset`, кодирует подписи через `TextCodec` и собирает [батчи для CTC](DATASET.md#батчи-pytorch-и-проверка-ctc) в `collate_fn`. Фабрика `make_loaders()` принимает настройки загрузки отдельно от конфигурации классификатора.
+
+При включённой группировке `make_loaders()` передаёт в `DataLoader` собственный `batch_sampler`. Класс `WidthBucketBatchSampler` получает только ширины из манифеста и возвращает списки индексов. За загрузку изображений отвечает `Dataset`, за динамическое дополнение и длины входов — `collate_fn`. Модуль `cyrillic_benchmark.py` измеряет объём тензоров и время обхода загрузчиков. Запуск сравнения доступен через `scripts/benchmark_cyrillic.py`.
 
 ### 5.3. Модели — `models.py`
 

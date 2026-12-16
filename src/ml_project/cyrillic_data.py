@@ -1,13 +1,15 @@
 """PyTorch batches for the prepared Cyrillic line manifests."""
 
 import json
-from collections.abc import Iterable
+import random
+from collections.abc import Iterable, Iterator
+from itertools import batched
 from pathlib import Path
 from typing import NamedTuple
 
 import torch
 from torch import Tensor
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 from torchvision.transforms.functional import pil_to_tensor
 
 from .config import SPLITS
@@ -17,6 +19,7 @@ from .prepare_cyrillic import HEIGHT, STRIDE, load_line
 
 ARCHIVE = Path("data/archive")
 PROCESSED = Path("data/processed/cyrillic")
+DEFAULT_BUCKET_MULTIPLIER = 100
 
 
 class TextCodec:
@@ -145,6 +148,62 @@ def collate_fn(samples: list[LineSample]) -> LineBatch:
     )
 
 
+class WidthBucketBatchSampler(Sampler[list[int]]):
+    """Group similar widths locally for training or globally for evaluation."""
+
+    def __init__(
+        self,
+        widths: Iterable[int],
+        batch_size: int = 32,
+        bucket_size_multiplier: int = DEFAULT_BUCKET_MULTIPLIER,
+        *,
+        shuffle: bool = True,
+        seed: int = 42,
+    ) -> None:
+        for value in (batch_size, bucket_size_multiplier):
+            if type(value) is not int or value < 1:
+                raise ValueError(
+                    "batch_size and bucket_size_multiplier must be positive integers"
+                )
+        self.widths = tuple(widths)
+        if any(type(w) is not int or w < 1 for w in self.widths):
+            raise ValueError("Expected positive integer widths")
+        self.batch_size = batch_size
+        self.bucket_size = batch_size * bucket_size_multiplier
+        self.shuffle = shuffle
+        self.seed = seed
+        self.epoch = 0
+
+    def __len__(self) -> int:
+        return (len(self.widths) + self.batch_size - 1) // self.batch_size
+
+    def __iter__(self) -> Iterator[list[int]]:
+        indices = list(range(len(self.widths)))
+        if not self.shuffle:
+            indices.sort(key=self.widths.__getitem__)
+            yield from map(list, batched(indices, self.batch_size))
+            return
+
+        epoch_seed = self.seed + self.epoch
+        rng = random.Random(epoch_seed)
+        self.epoch += 1
+        rng.shuffle(indices)
+        batches = []
+        for group in batched(indices, self.bucket_size):
+            ordered = sorted(group, key=self.widths.__getitem__)
+            # With only one pool, distinct widths would fix all memberships.
+            # Exchange the closest neighbors at alternating batch boundaries.
+            if len(indices) <= self.bucket_size and self.batch_size > 1:
+                first = 1 + epoch_seed % 2
+                for i in range(
+                    first * self.batch_size, len(ordered), 2 * self.batch_size
+                ):
+                    ordered[i - 1], ordered[i] = ordered[i], ordered[i - 1]
+            batches.extend(batched(ordered, self.batch_size))
+        rng.shuffle(batches)
+        yield from map(list, batches)
+
+
 def make_loaders(
     *,
     archive: Path = ARCHIVE,
@@ -153,17 +212,31 @@ def make_loaders(
     num_workers: int = 0,
     pin_memory: bool = False,
     seed: int = 42,
+    bucketing: bool = True,
+    bucket_size_multiplier: int = DEFAULT_BUCKET_MULTIPLIER,
 ) -> dict[str, DataLoader[LineBatch]]:
-    """Build independent loaders, shuffling only train with a local generator."""
-    return {
-        split: DataLoader(
-            CyrillicDataset(split, archive=archive, processed=processed),
-            batch_size=batch_size,
-            shuffle=split == "train",
+    """Use sortish train batches and width-sorted evaluation, or plain loading."""
+    loaders = {}
+    for split in SPLITS:
+        dataset = CyrillicDataset(split, archive=archive, processed=processed)
+        train = split == "train"
+        if bucketing:
+            sampler = WidthBucketBatchSampler(
+                (int(row["input_width"]) for row in dataset.rows),
+                batch_size,
+                bucket_size_multiplier,
+                shuffle=train,
+                seed=seed,
+            )
+            batching = {"batch_sampler": sampler}
+        else:
+            batching = {"batch_size": batch_size, "shuffle": train}
+        loaders[split] = DataLoader(
+            dataset,
             generator=torch.Generator().manual_seed(seed),
             num_workers=num_workers,
             pin_memory=pin_memory,
             collate_fn=collate_fn,
+            **batching,
         )
-        for split in SPLITS
-    }
+    return loaders
