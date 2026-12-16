@@ -181,6 +181,55 @@ python scripts/benchmark_cyrillic.py > artifacts/cyrillic-bucketing/benchmark-se
 RUN_CYRILLIC_FULL=1 python -m pytest -q -s tests/test_width_bucketing.py tests/test_cyrillic_data.py tests/test_cyrillic_pipeline_full.py
 ```
 
+### Парные данные Corruptor
+
+[`PairedCyrillicDataset`](src/ml_project/paired_data.py) читает готовый каталог запуска `generate_lines.py` по [файловому контракту](docs/DATASET.md#парные-изображения-corruptor). Пакет Corruptor для загрузки не нужен. Передайте корень с `config.json` схемы 1, завершённым `report.json`, манифестом и PNG нужной выборки. Поддерживаются `single`, `random` и `full`. Для `val` достаточно данных этой выборки, её исходного CSV, алфавита train и сводки, если она указана в конфигурации. Каталог очищенных манифестов задаёт `processed`, по умолчанию `data/processed/cyrillic`.
+
+Пример для полного запуска на Validation из соседнего каталога. Путь можно заменить на каталог с копией результатов.
+
+```python
+from pathlib import Path
+from ml_project.paired_data import PairedCyrillicDataset, make_paired_loader
+
+root = Path("../Digital-data-corruptor/output/val-full")
+pairs = PairedCyrillicDataset(root, "val")
+sample = pairs[0]
+assert sample.original.shape == sample.corrupted.shape
+
+loader = make_paired_loader(
+    root, "val", mode="paired", corruption_type="gaussian_noise", severity="heavy",
+    batch_size=32, num_workers=0, pin_memory=False, seed=42,
+    bucketing=True, bucket_size_multiplier=100,
+)
+batch = next(iter(loader))
+assert batch.original_images.shape == batch.corrupted_images.shape
+mask = batch.valid_mask()
+print(batch.source_ids[0], batch.texts[0], batch.widths[0], batch.input_lengths[0])
+targets = batch.targets.split(batch.target_lengths.tolist())
+assert [loader.dataset.codec.decode(t) for t in targets] == batch.texts
+```
+
+Фильтры можно сочетать. Пустая выборка или неизвестный идентификатор вызывают `ValueError`. Для сравнения результатов используйте `source_id`, а внутри одного источника также тип и уровень искажения.
+
+```python
+originals = PairedCyrillicDataset(root, "val", mode="original")
+noise = make_paired_loader(root, "val", mode="corrupted", corruption_type="gaussian_noise")
+medium = make_paired_loader(root, "val", severity="medium")
+debug = make_paired_loader(root, "val", source_ids=[sample.source_id], bucketing=False)
+```
+
+В режиме `original` каждый источник встречается один раз. В `corrupted` каждая выбранная копия даёт один элемент. Поля отсутствующей стороны равны `None`. В CRNN передавайте выбранный тензор и `batch.input_lengths`. Для `train` с группировкой перед каждой эпохой вызывайте `loader.batch_sampler.set_epoch(epoch)`. Изображения проверяются при чтении. Чтобы проверить все PNG, пройдите загрузчик `paired` без фильтров до конца.
+
+Первая команда выполняет автономные тесты, вторая также включает проверки с локальными данными и рабочими процессами PyTorch. Последняя команда печатает результаты [сравнения загрузчиков](docs/DATASET.md#скорость-загрузки-пар) в CSV.
+
+```bash
+MPLBACKEND=Agg python -m pytest -q
+ROOT="../Digital-data-corruptor/output/val-full"
+MPLBACKEND=Agg RUN_CYRILLIC_FULL=1 CORRUPTOR_VAL_FULL="$ROOT" python -m pytest -q
+CORRUPTOR_VAL_FULL="$ROOT" python -m pytest -q -s tests/test_paired_pipeline_full.py
+python scripts/benchmark_paired.py "$ROOT"
+```
+
 ### Baseline CRNN для строк
 
 После [подготовки манифестов](#подготовленные-выборки-для-crnn) можно проверить прямой проход и потери на CPU. Пример использует первый батч train с разными длинами последовательностей при включённой группировке.

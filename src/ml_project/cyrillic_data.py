@@ -2,7 +2,7 @@
 
 import json
 import random
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from itertools import batched
 from pathlib import Path
 from typing import NamedTuple
@@ -126,14 +126,22 @@ class LineBatch(NamedTuple):
     filenames: list[str]
 
 
+def pad_lines(lines: list[Tensor], widths: list[int]) -> Tensor:
+    """Right-pad aligned grayscale lines with white, preserving sample order."""
+    images = torch.ones((len(lines), 1, HEIGHT, max(widths)), dtype=torch.float32)
+    for dest, line, width in zip(images, lines, widths, strict=True):
+        if line.shape != (1, HEIGHT, width):
+            raise ValueError(f"Expected shape [1, {HEIGHT}, {width}], got {line.shape}")
+        dest[..., :width] = line
+    return images
+
+
 def collate_fn(samples: list[LineSample]) -> LineBatch:
     """Pad with white on the right, retaining the original time axis per line."""
     if not samples:
         raise ValueError("Empty batch")
     widths = [sample.image.size(-1) for sample in samples]
-    images = torch.ones((len(samples), 1, HEIGHT, max(widths)), dtype=torch.float32)
-    for dest, sample, width in zip(images, samples, widths, strict=True):
-        dest[..., :width] = sample.image
+    images = pad_lines([s.image for s in samples], widths)
     widths_tensor = torch.tensor(widths, dtype=torch.long)
     return LineBatch(
         images=images,
@@ -244,6 +252,42 @@ class WidthBucketBatchSampler(Sampler[list[int]]):
         return iter(batches)
 
 
+def make_line_loader[Sample, Batch](
+    dataset: Dataset[Sample],
+    widths: Iterable[int],
+    split: str,
+    collate: Callable[[list[Sample]], Batch],
+    *,
+    batch_size: int = 32,
+    num_workers: int = 0,
+    pin_memory: bool = False,
+    seed: int = 42,
+    bucketing: bool = True,
+    bucket_size_multiplier: int = DEFAULT_BUCKET_MULTIPLIER,
+) -> DataLoader[Batch]:
+    """Apply the same sampling and worker settings to any line dataset."""
+    train = split == "train"
+    if bucketing:
+        sampler = WidthBucketBatchSampler(
+            widths,
+            batch_size,
+            bucket_size_multiplier,
+            shuffle=train,
+            seed=seed,
+        )
+        batching = {"batch_sampler": sampler}
+    else:
+        batching = {"batch_size": batch_size, "shuffle": train}
+    return DataLoader(
+        dataset,
+        generator=torch.Generator().manual_seed(seed),
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        collate_fn=collate,
+        **batching,
+    )
+
+
 def make_loaders(
     *,
     archive: Path = ARCHIVE,
@@ -259,24 +303,16 @@ def make_loaders(
     loaders = {}
     for split in SPLITS:
         dataset = CyrillicDataset(split, archive=archive, processed=processed)
-        train = split == "train"
-        if bucketing:
-            sampler = WidthBucketBatchSampler(
-                (int(row["input_width"]) for row in dataset.rows),
-                batch_size,
-                bucket_size_multiplier,
-                shuffle=train,
-                seed=seed,
-            )
-            batching = {"batch_sampler": sampler}
-        else:
-            batching = {"batch_size": batch_size, "shuffle": train}
-        loaders[split] = DataLoader(
+        loaders[split] = make_line_loader(
             dataset,
-            generator=torch.Generator().manual_seed(seed),
+            (int(row["input_width"]) for row in dataset.rows),
+            split,
+            collate_fn,
+            batch_size=batch_size,
             num_workers=num_workers,
             pin_memory=pin_memory,
-            collate_fn=collate_fn,
-            **batching,
+            seed=seed,
+            bucketing=bucketing,
+            bucket_size_multiplier=bucket_size_multiplier,
         )
     return loaders
