@@ -2,7 +2,9 @@
 
 **Цель проекта** — распознавать на изображениях рукописный текст на кириллице. В тексте допускаются только кириллические русского алфавита буквы, обычные пробелы, арабские цифры от `0` до `9` и знаки препинания `( ) - , . ; : ? ! « » [ ] '`.
 
-**Текущая модель** распознаёт один рукописный символ на изображении. У неё 43 класса — 33 русские буквы, включая Ё, и 10 цифр. Буквы возвращаются в верхнем регистре. Модель пока не распознаёт знаки препинания и не читает слова или строки целиком.
+**Обученный классификатор** распознаёт один рукописный символ на изображении. У него 43 класса — 33 русские буквы, включая Ё, и 10 цифр. Буквы возвращаются в верхнем регистре. Команды обучения и распознавания отдельных символов ниже используют эту модель.
+
+**[Baseline CRNN для строк](#baseline-crnn-для-строк)** принимает батчи переменной ширины и выдаёт логиты для CTC. Модель проверена на реальных батчах. Обученных весов CRNN и декодирования в текст пока нет.
 
 ## Распознавание в рабочей папке
 
@@ -179,6 +181,46 @@ python scripts/benchmark_cyrillic.py > artifacts/cyrillic-bucketing/benchmark-se
 RUN_CYRILLIC_FULL=1 python -m pytest -q -s tests/test_width_bucketing.py tests/test_cyrillic_data.py tests/test_cyrillic_pipeline_full.py
 ```
 
+### Baseline CRNN для строк
+
+После [подготовки манифестов](#подготовленные-выборки-для-crnn) можно проверить прямой проход и потери на CPU. Пример использует первый батч train с разными длинами последовательностей при включённой группировке.
+
+```python
+import torch
+
+from ml_project.crnn import CRNN
+from ml_project.cyrillic_data import make_loaders
+
+torch.manual_seed(42)
+train = make_loaders(batch_size=32, seed=42)["train"]
+codec = train.dataset.codec
+model = CRNN(num_classes=codec.num_classes).eval()
+batch = next(b for b in train if b.input_lengths.min() < b.input_lengths.max())
+assert torch.equal(model.output_lengths(batch.widths), batch.input_lengths)
+
+with torch.inference_mode():
+    logits = model(batch.images, batch.input_lengths)
+    criterion = torch.nn.CTCLoss(blank=codec.blank, reduction="none", zero_infinity=False)
+    losses = criterion(
+        logits.log_softmax(2), batch.targets, batch.input_lengths, batch.target_lengths
+    )
+    assert torch.isfinite(losses).all()
+
+print(sum(p.numel() for p in model.parameters() if p.requires_grad))
+print(batch.images.shape, logits.shape, losses.shape)
+```
+
+Для текущего алфавита из 87 символов и blank модель содержит **1 791 800** обучаемых параметров. В примере вход имеет форму `[32, 1, 32, 94]`, логиты — `[47, 32, 88]`, потери — `[32]`. Строка шириной 93 px даёт 46 шагов, остальные 31 строка шириной 94 px — по 47. В `forward` и CTC передавайте готовые `batch.input_lengths` без повторного деления на два.
+
+[Тесты CRNN](tests/test_crnn.py) проверяют формы тензоров, порядок строк, padding, градиенты, один шаг оптимизации и восстановление `state_dict`. Вторая команда дополнительно сверяет длины по всем манифестам, запускает CNN на одном изображении каждой встречающейся ширины и проверяет CRNN на полных и неполных батчах train, val и test. Обновление весов на реальных данных выполняется только на одном батче train.
+
+```bash
+python -m pytest -q tests/test_crnn.py
+RUN_CYRILLIC_FULL=1 python -m pytest -q -s tests/test_crnn.py
+```
+
+[Промежуточные размеры](docs/ARCHITECTURE.md#baseline-crnn) и [обоснование по данным EDA](docs/DECISIONS.md#baseline-crnn-для-строк). Конечность потерь подтверждает возможность вычислить CTC. Качество чтения строк пока не измерялось.
+
 ### Исследование данных для CRNN
 
 Четыре выполненных ноутбука исследуют `train`, `val` и `test` раздельно. Конфигурация CTC, наблюдаемый алфавит и параметры стандартизации получены только по `train`. Для воспроизведения запустите ноутбуки в указанном порядке.
@@ -188,7 +230,7 @@ RUN_CYRILLIC_FULL=1 python -m pytest -q -s tests/test_width_bucketing.py tests/t
 3. [Символы и разметка](notebooks/character_distribution.ipynb) проверяет покрытие алфавита, дубли и противоречивые подписи.
 4. [Предобработка](notebooks/preprocessing_experiments.ipynb) сравнивает варианты ориентации и нормализации с использованием [журнала визуальной проверки](docs/cyrillic_orientation_review.csv).
 
-В `train` обнаружено 36 групп одинаковых изображений с разными подписями, в `val` ещё три. С учётом предложенных поворотов при высоте 32 px и уменьшении ширины вдвое для одного обучающего примера всё ещё не хватает шагов CTC. [Методика, результаты и ограничения](docs/DATASET.md#исследование-длин-и-совместимости-с-ctc).
+В исходном `train` обнаружено 36 групп одинаковых изображений с разными подписями, в `val` ещё три. После предложенных поворотов при высоте 32 px и уменьшении ширины вдвое для одного обучающего примера не хватало шагов CTC. При подготовке манифестов этот пример исключили из-за неоднозначной ориентации. [Методика, результаты и ограничения](docs/DATASET.md#исследование-длин-и-совместимости-с-ctc).
 
 Установите проект по инструкции выше. В окружении с Jupyter запустите все ячейки сверху вниз или выполните из корня проекта следующие команды. Первая команда нужна только при отсутствии инструментов запуска ноутбуков.
 
