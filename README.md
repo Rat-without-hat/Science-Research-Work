@@ -131,6 +131,30 @@ text, input_length = row["text"], int(row["steps"])
 
 [Сравнение до и после подготовки, формат манифестов и причины исключений](docs/DATASET.md#подготовленные-выборки-для-crnn)
 
+### Загрузка батчей для CTC
+
+После подготовки манифестов запустите пример из корня проекта. Он загружает первый батч и восстанавливает его подписи из целевых последовательностей.
+
+```python
+from ml_project.cyrillic_data import make_loaders
+
+loaders = make_loaders(batch_size=32, num_workers=0, pin_memory=False, seed=42)
+train, val, test = loaders["train"], loaders["val"], loaders["test"]
+codec = train.dataset.codec
+batch = next(iter(train))
+print(batch.images.shape, batch.targets.shape, codec.num_classes)
+sequences = batch.targets.split(batch.target_lengths.tolist())
+assert [codec.decode(ids) for ids in sequences] == batch.texts
+```
+
+Для других путей передайте в `make_loaders` аргументы `archive` и `processed` типа `pathlib.Path`. Только `train` перемешивается при каждом проходе. Повторное создание загрузчиков с тем же `seed` воспроизводит последовательность эпох. У `val` и `test` сохраняется порядок CSV. Все загрузчики возвращают последний неполный батч.
+
+Обычный `python -m pytest` проверяет компоненты на небольших временных данных. Следующая команда дополнительно проверяет загрузку с одним рабочим процессом и выполняет [полный проход](docs/DATASET.md#батчи-pytorch-и-проверка-ctc) по всем трём выборкам. Нужны исходные изображения, готовые манифесты и доступ к разделяемой памяти PyTorch.
+
+```bash
+RUN_CYRILLIC_FULL=1 python -m pytest -q -s tests/test_cyrillic_data.py tests/test_cyrillic_pipeline_full.py
+```
+
 ### Исследование данных для CRNN
 
 Четыре выполненных ноутбука исследуют `train`, `val` и `test` раздельно. Конфигурация CTC, наблюдаемый алфавит и параметры стандартизации получены только по `train`. Для воспроизведения запустите ноутбуки в указанном порядке.
