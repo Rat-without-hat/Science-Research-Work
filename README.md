@@ -4,7 +4,7 @@
 
 **Обученный классификатор** распознаёт один рукописный символ на изображении. У него 43 класса — 33 русские буквы, включая Ё, и 10 цифр. Буквы возвращаются в верхнем регистре. Команды обучения и распознавания отдельных символов ниже используют эту модель.
 
-**[Baseline CRNN для строк](#baseline-crnn-для-строк)** принимает батчи переменной ширины и выдаёт логиты для CTC. Модель проверена на реальных батчах. Обученных весов CRNN и декодирования в текст пока нет.
+**[Baseline CRNN для строк](#baseline-crnn-для-строк)** принимает батчи переменной ширины и выдаёт логиты для CTC. Реализованы [декодирование в текст и метрики](#декодирование-ctc-и-метрики-строк). CRNN ещё не обучалась. [План исследования](docs/EXPERIMENTS.md) описывает сравнение обучения на исходной и смешанной выборках.
 
 ## Распознавание в рабочей папке
 
@@ -269,6 +269,90 @@ RUN_CYRILLIC_FULL=1 python -m pytest -q -s tests/test_crnn.py
 ```
 
 [Промежуточные размеры](docs/ARCHITECTURE.md#baseline-crnn) и [обоснование по данным EDA](docs/DECISIONS.md#baseline-crnn-для-строк). Конечность потерь подтверждает возможность вычислить CTC. Качество чтения строк пока не измерялось.
+
+### Декодирование CTC и метрики строк
+
+[`ctc_greedy_decode`](src/ml_project/decoding.py) принимает логиты `[T, B, C]` без softmax, длины `[B]` в шагах CNN и существующий `TextCodec`. Для каждой строки декодер выбирает классы через `argmax`, оставляет только первые `input_lengths[i]` шагов, объединяет соседние повторы и удаляет blank. Так `К А С blank С А` превращается в `КАССА`. Результат — список строк в порядке батча.
+
+Пример на первом батче Validation после подготовки манифестов. Случайные веса позволяют проверить передачу данных. Значения метрик для этих весов не характеризуют качество обученной модели.
+
+```python
+import torch
+
+from ml_project.crnn import CRNN
+from ml_project.cyrillic_data import CyrillicDataset, collate_fn, make_line_loader
+from ml_project.decoding import ctc_greedy_decode
+from ml_project.metrics import MetricAccumulator, compute_metrics
+
+torch.manual_seed(42)
+val = CyrillicDataset("val")
+loader = make_line_loader(
+    val, (int(r["input_width"]) for r in val.rows), "val", collate_fn, batch_size=32
+)
+model = CRNN(val.codec.num_classes).eval()
+batch = next(iter(loader))
+with torch.inference_mode():
+    logits = model(batch.images, batch.input_lengths)
+    predictions = ctc_greedy_decode(logits, batch.input_lengths, val.codec)
+
+assert len(predictions) == len(batch.texts)
+print(compute_metrics("мой кот", "мой кит"))  # CER = 1/7, WER = 1/2
+metrics = MetricAccumulator()
+metrics.update_batch(batch.texts, predictions)
+print(metrics.compute())
+metrics.reset()
+metrics.update("кот", "кит")
+metrics.update_batch(["мой кот"], ["мой кот"])
+assert metrics.compute().cer == 1 / 10
+```
+
+Для оценки выборки создайте накопитель до цикла, вызывайте `update_batch` на каждом батче и `compute()` после прохода. CER и WER делят суммарное число правок на суммарное число эталонных символов и слов соответственно. Exact Match Accuracy показывает долю дословных совпадений. При нулевом знаменателе соответствующая метрика равна `None`. [Правила сравнения и граничные случаи](docs/DECISIONS.md#декодирование-и-метрики-строк).
+
+#### Записи и группы
+
+Продолжение примера. Для `LineBatch` один раз постройте индекс по манифесту своей выборки. После сортировки по ширине каждая запись получает свой `source_id` по имени файла.
+
+```python
+from ml_project.recognition import GroupedMetrics, recognition_records, source_index
+
+ids = source_index(val)
+originals = recognition_records(batch, predictions, source_ids=ids)
+assert originals[0].source_id == ids[batch.filenames[0]]
+assert originals[0].corruption_type is originals[0].severity is None
+```
+
+Для [данных Corruptor](#парные-данные-corruptor) идентификаторы уже есть в батче. Ниже пример с одним батчем искажённых входов. В режиме `paired` для исходной стороны используйте `pair.original_images` и `side="original"`. Для общей оценки оригиналов используйте `CyrillicDataset` или `mode="original"`, чтобы учесть каждый источник один раз.
+
+```python
+from pathlib import Path
+from ml_project.paired_data import make_paired_loader
+
+root = Path("../Digital-data-corruptor/output/val-full")
+pairs = make_paired_loader(root, "val", mode="corrupted", batch_size=32)
+pair = next(iter(pairs))
+with torch.inference_mode():
+    output = model(pair.corrupted_images, pair.input_lengths)
+    texts = ctc_greedy_decode(output, pair.input_lengths, pairs.dataset.codec)
+
+records = recognition_records(pair, texts, side="corrupted")
+groups = GroupedMetrics()
+groups.update_batch(records)
+result = groups.compute()
+print(result.overall, result.by_type, result.by_severity, result.by_variant)
+```
+
+`overall` учитывает все переданные записи, `original` только исходные. Словари для копий содержат встреченные типы, уровни и ключи `(corruption_type, severity)`. Для каждого условия A1–B2 используйте отдельный накопитель. Для сохранения записей вызовите `write_jsonl(path, records)` из `ml_project.recognition`. Функция принимает и генератор записей за весь проход, пишет по одному объекту UTF-8 на строку и отказывается перезаписывать файл. Для сравнения моделей сохраняйте результаты в разных каталогах.
+
+#### Проверки декодирования
+
+Первая команда выполняет автономные тесты новых модулей. Вторая требует подготовленный Validation, исходные изображения и готовый полный запуск Corruptor.
+
+```bash
+python -m pytest -q tests/test_decoding.py tests/test_metrics.py tests/test_recognition.py
+CORRUPTOR_VAL_FULL="../Digital-data-corruptor/output/val-full" python -m pytest -q -s tests/test_recognition_full.py
+```
+
+На CPU проверены 1 484 оригинала и 17 808 копий. Для пяти парных батчей максимальной шириной 24, 80, 114, 128 и 374 px проверены обе стороны. Принудительная замена выходных шагов за пределами действительных длин сохранила предсказания. **На искусственных логитах из эталонов** восстановлены все 1 484 подписи, включая 121 с соседними повторами. CER и WER равны 0, Exact Match Accuracy равна 1.
 
 ### Исследование данных для CRNN
 
