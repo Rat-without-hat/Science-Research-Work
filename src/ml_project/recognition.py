@@ -1,10 +1,12 @@
 """Align decoded lines with image metadata, group scores and export JSONL."""
 
 import json
+import os
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Literal
 
 from .cyrillic_data import CyrillicDataset, LineBatch
@@ -88,10 +90,24 @@ def recognition_records(
 
 
 def write_jsonl(path: Path, records: Iterable[RecognitionRecord]) -> None:
-    """Stream UTF-8 records to a new file without overwriting a previous run."""
-    with path.open("x", encoding="utf-8") as stream:
+    """Stream UTF-8 records and atomically publish a new file via a hard link."""
+    path = path.absolute()
+    if path.exists(follow_symlinks=False):
+        raise FileExistsError(path)
+
+    with NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=path.parent,
+        suffix=".tmp",
+        delete_on_close=False,
+    ) as stream:
         for record in records:
             stream.write(json.dumps(asdict(record), ensure_ascii=False) + "\n")
+        # Keep the temporary name until context exit, but flush and close first.
+        stream.close()
+        # This fails atomically if another writer took the name during iteration.
+        os.link(stream.name, path)
 
 
 @dataclass(frozen=True, slots=True)

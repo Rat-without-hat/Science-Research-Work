@@ -108,8 +108,92 @@ def test_record_export(tmp_path, paired):
         severity="light",
     )
     assert rows[1]["reference"] == " я " and rows[1]["exact_match"]
+    assert list(tmp_path.iterdir()) == [path]
     with pytest.raises(FileExistsError):
         write_jsonl(path, [])
+
+
+def test_jsonl_published_only_after_generator_finishes(tmp_path, paired):
+    path = tmp_path / "результаты.jsonl"
+    records = recognition_records(paired, ['"Ё"\nя', " я ", "а\tб"], side="original")
+
+    def generate():
+        for record in records:
+            yield record
+            assert not path.exists()
+            assert len(list(tmp_path.iterdir())) == 1
+
+    write_jsonl(path, generate())
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert "Ё" in lines[0]
+    assert [json.loads(line) for line in lines] == [asdict(r) for r in records]
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_empty_jsonl(tmp_path):
+    path = tmp_path / "empty.jsonl"
+    write_jsonl(path, [])
+    assert path.read_bytes() == b""
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_jsonl_generator_failure(tmp_path, paired, count):
+    records = recognition_records(paired, paired.texts, side="original")
+    failure = RuntimeError("interrupted inference")
+
+    def generate():
+        yield from records[:count]
+        raise failure
+
+    with pytest.raises(RuntimeError) as error:
+        write_jsonl(tmp_path / "predictions.jsonl", generate())
+    assert error.value is failure
+    assert not list(tmp_path.iterdir())
+
+
+def test_jsonl_serialization_failure_stops_iteration(tmp_path, paired):
+    record = recognition_records(paired, paired.texts, side="original")[0]
+
+    def generate():
+        yield record
+        yield replace(record, prediction=object())
+        pytest.fail("Generator advanced beyond a malformed record")
+
+    with pytest.raises(TypeError, match="JSON serializable"):
+        write_jsonl(tmp_path / "predictions.jsonl", generate())
+    assert not list(tmp_path.iterdir())
+
+
+def test_jsonl_existing_file_rejected_before_iteration(tmp_path):
+    path = tmp_path / "existing.jsonl"
+    path.write_bytes(b"previous run")
+
+    def generate():
+        pytest.fail("Existing results must be detected before consuming records")
+        yield
+
+    with pytest.raises(FileExistsError):
+        write_jsonl(path, generate())
+    assert path.read_bytes() == b"previous run"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_jsonl_competing_writer_keeps_its_file(tmp_path, paired):
+    path = tmp_path / "predictions.jsonl"
+    records = recognition_records(paired, paired.texts, side="original")
+
+    def generate():
+        yield records[0]
+        assert not path.exists()
+        write_jsonl(path, records[1:])
+        yield records[1]
+
+    with pytest.raises(FileExistsError):
+        write_jsonl(path, generate())
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line) for line in lines] == [asdict(r) for r in records[1:]]
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_wrong_batch_or_side(paired):
