@@ -29,13 +29,20 @@ def _width(w: int, h: int) -> int:
     return int(scaled_width(np.asarray(w), np.asarray(h), HEIGHT))
 
 
+def resize_line(image: Image.Image, max_width: int | None = None) -> Image.Image:
+    """Convert an oriented line to grayscale at the training height."""
+    width = _width(*image.size)
+    if max_width is not None and width > max_width:
+        raise ValueError(f"Prepared line width {width} exceeds the limit {max_width}")
+    return image.convert("L").resize((width, HEIGHT), Image.Resampling.BILINEAR)
+
+
 def _transform(rgb: Image.Image, rotation: str) -> Image.Image:
     if rotation in ROTATIONS:
         rgb = rgb.transpose(ROTATIONS[rotation])
     elif rotation != "keep":
         raise ValueError(f"Invalid rotation: {rotation}")
-    size = (_width(*rgb.size), HEIGHT)
-    return rgb.convert("L").resize(size, Image.Resampling.BILINEAR)
+    return resize_line(rgb)
 
 
 def load_line(archive: Path, row: dict) -> Image.Image:

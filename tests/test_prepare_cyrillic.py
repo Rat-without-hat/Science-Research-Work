@@ -65,7 +65,7 @@ def test_reproducibility_and_integrity(dataset):
     assert stats["std_255"] == pytest.approx(245 * 1279**0.5 / 1280)
     with pytest.raises(ValueError, match="training records"):
         training_pixels(archive, out / "val.csv")
-    alphabet = json.loads((out / "alphabet.json").read_text())
+    alphabet = json.loads((out / "alphabet.json").read_text(encoding="utf-8"))
     assert alphabet["blank"] == 0 and alphabet["char_to_id"] == {" ": 1, "А": 2, "а": 3}
     assert read_csv(out / "train.csv")[0]["text"] == " Аа "
     assert not read_csv(out / "excluded.csv")

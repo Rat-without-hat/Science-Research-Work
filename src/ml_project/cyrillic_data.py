@@ -27,8 +27,24 @@ class TextCodec:
 
     def __init__(self, path: Path):
         data = json.loads(path.read_text(encoding="utf-8"))
+        self._initialize(data, str(path))
+
+    @classmethod
+    def from_mapping(cls, mapping: dict[str, int]) -> "TextCodec":
+        """Reconstruct the training alphabet embedded in a checkpoint."""
+        codec = cls.__new__(cls)
+        codec._initialize(
+            {"source": "train", "blank": 0, "char_to_id": mapping}, "checkpoint"
+        )
+        return codec
+
+    def mapping(self) -> dict[str, int]:
+        """Return a copy of the symbol-to-index mapping."""
+        return self._char_to_id.copy()
+
+    def _initialize(self, data: object, location: str) -> None:
         if not isinstance(data, dict):
-            raise ValueError(f"Invalid CTC alphabet: {path}")
+            raise ValueError(f"Invalid CTC alphabet: {location}")
         mapping = data.get("char_to_id")
         if (
             data.get("source") != "train"
@@ -36,10 +52,13 @@ class TextCodec:
             or data["blank"] != 0
             or not isinstance(mapping, dict)
             or not mapping
-            or any(len(c) != 1 or type(i) is not int for c, i in mapping.items())
+            or any(
+                not isinstance(c, str) or len(c) != 1 or type(i) is not int
+                for c, i in mapping.items()
+            )
             or set(mapping.values()) != set(range(1, len(mapping) + 1))
         ):
-            raise ValueError(f"Invalid CTC alphabet: {path}")
+            raise ValueError(f"Invalid CTC alphabet: {location}")
         self.blank = data["blank"]
         self.num_classes = len(mapping) + 1
         self._char_to_id = mapping
@@ -134,6 +153,13 @@ def pad_lines(lines: list[Tensor], widths: list[int]) -> Tensor:
             raise ValueError(f"Expected shape [1, {HEIGHT}, {width}], got {line.shape}")
         dest[..., :width] = line
     return images
+
+
+def valid_pixel_mask(images: Tensor, widths: Tensor) -> Tensor:
+    """Return a broadcastable view of each line before right padding."""
+    widths = widths.to(images.device)
+    columns = torch.arange(images.size(-1), device=images.device)
+    return (columns < widths[:, None, None, None]).expand_as(images)
 
 
 def collate_fn(samples: list[LineSample]) -> LineBatch:
@@ -298,11 +324,19 @@ def make_loaders(
     seed: int = 42,
     bucketing: bool = True,
     bucket_size_multiplier: int = DEFAULT_BUCKET_MULTIPLIER,
+    splits: tuple[str, ...] = SPLITS,
+    limits: dict[str, int | None] | None = None,
 ) -> dict[str, DataLoader[LineBatch]]:
-    """Use sortish train batches and width-sorted evaluation, or plain loading."""
+    """Load selected splits, optionally taking seeded subsets before batching."""
     loaders = {}
-    for split in SPLITS:
+    for split in splits:
         dataset = CyrillicDataset(split, archive=archive, processed=processed)
+        limit = (limits or {}).get(split)
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise ValueError("Split limits must be positive integers")
+        if limit is not None and limit < len(dataset):
+            indices = sorted(random.Random(seed).sample(range(len(dataset)), limit))
+            dataset.rows = [dataset.rows[index] for index in indices]
         loaders[split] = make_line_loader(
             dataset,
             (int(row["input_width"]) for row in dataset.rows),
